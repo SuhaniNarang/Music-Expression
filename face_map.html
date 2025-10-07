@@ -1,0 +1,558 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>NIME Face→Music (3-min, Live-Server Safe, v2)</title>
+<style>
+  :root{--bg:#0b0f14;--fg:#e6edf3;--muted:#8aa;--brand:#9ad1ff}
+  html,body{height:100%;margin:0}
+  body{font:16px/1.5 system-ui,Segoe UI,Roboto,Arial;background:radial-gradient(1000px 600px at 20% -10%, #14202e, #0b0f14 60%);color:var(--fg);display:flex;flex-direction:column}
+  .camera{flex:3;display:flex;justify-content:center;align-items:center;padding:16px;position:relative}
+  .wrap{position:relative;width:92%;height:100%;border-radius:22px;overflow:hidden;box-shadow:0 20px 50px rgba(0,0,0,.55);background:#000}
+  video,canvas{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+  /* We keep video unmirrored and mirror in canvas draw (prevents landmark drift) */
+  .hud{position:absolute;bottom:16px;left:16px;right:16px;display:flex;gap:10px;flex-wrap:wrap;z-index:2}
+  .chip{backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);background:rgba(15,21,32,.55);border:1px solid #2a3a50;border-radius:12px;padding:8px 12px;font-size:14px}
+  .chip b{color:var(--brand)}
+  .footer{flex:1;background:rgba(15,21,32,.85);border-top:2px solid #1f2a3a;border-radius:28px 28px 0 0;box-shadow:0 -10px 28px rgba(0,0,0,.5);padding:20px;display:flex;flex-direction:column;gap:8px}
+  .controls{display:flex;flex-wrap:wrap;gap:10px;justify-content:center}
+  button{background:linear-gradient(135deg,#1c2d4a,#24395c);color:#cfe2ff;border:1px solid #263449;padding:10px 16px;border-radius:14px;cursor:pointer}
+  button[disabled]{opacity:.5;cursor:not-allowed}
+  .pill{display:inline-flex;align-items:center;gap:8px;background:#0e1a28;border:1px solid #263449;padding:8px 12px;border-radius:999px;font-size:14px}
+  .meter{width:120px;height:6px;border-radius:999px;background:#1a2a3f;overflow:hidden}
+  .meter>i{display:block;height:100%;width:10%;background:linear-gradient(90deg,#60a5fa,#a78bfa);transform-origin:left center}
+  .tiny{color:var(--muted);font-size:12px;text-align:center}
+  .banner{position:fixed;top:0;left:0;right:0;background:#5b1e1e;color:#ffdede;padding:8px 12px;font-size:13px;text-align:center;display:none;z-index:99;border-bottom:1px solid #7a2a2a}
+  .timer{position:absolute;top:12px;left:12px;right:12px;display:flex;gap:10px;align-items:center;z-index:2}
+  .counter{font-variant-numeric:tabular-nums;background:rgba(0,0,0,.45);border:1px solid #2a3a50;border-radius:10px;padding:6px 10px;font-weight:700}
+  .prog{flex:1;height:10px;background:#0f1826;border:1px solid #283a54;border-radius:999px;overflow:hidden}
+  .prog>i{display:block;height:100%;width:0;background:linear-gradient(90deg,#60a5fa,#a78bfa)}
+  .err{color:#ffb0b0}
+</style>
+<script src="https://cdn.jsdelivr.net/npm/face-api.js@0.22.2/dist/face-api.min.js"></script>
+</head>
+<body>
+<div id="httpsBanner" class="banner">⚠️ Camera needs <b>https</b> or <b>localhost/127.0.0.1</b>. With VS Code Live Server, open <b>http://127.0.0.1:5500</b> or <b>http://localhost:5500</b>.</div>
+
+<div class="camera">
+  <div class="wrap">
+    <div class="timer">
+      <div class="counter" id="timeLeft">03:00</div>
+      <div class="prog"><i id="progressFill"></i></div>
+    </div>
+    <video id="video" playsinline muted></video>
+    <canvas id="overlay"></canvas>
+    <div class="hud">
+      <div class="chip">Expr: <b id="hudExpr">—</b> <span id="hudConf" style="opacity:.8;margin-left:6px">0.00</span></div>
+      <div class="chip">Energy <span class="meter" style="margin-left:8px"><i id="hudEnergy"></i></span></div>
+      <div class="chip">FPS: <b id="hudFps">0</b></div>
+      <div class="chip">Audio: <b id="hudEng">ambient+</b></div>
+    </div>
+  </div>
+</div>
+
+<div class="footer">
+  <div class="controls">
+    <button id="startBtn">Start (Camera + Audio)</button>
+    <button id="pauseBtn" disabled>Pause</button>
+    <button id="stopBtn" disabled>Stop</button>
+    <label class="pill">BPM <input type="range" id="bpm" min="50" max="160" value="96"> <span id="bpmVal">96</span></label>
+    <label class="pill">Sensitivity <input type="range" id="sens" min="0.6" max="1.6" step="0.05" value="1.0"> <span id="sensVal">1.0</span></label>
+    <label class="pill"><input type="checkbox" id="glasses"> Glasses mode</label>
+    <label class="pill"><input type="checkbox" id="rehearsal"> Rehearsal (no 3-min cutoff)</label>
+  </div>
+  <div class="tiny" id="status"></div>
+  <div class="tiny err" id="lastError"></div>
+</div>
+
+<script>
+/* ---------- run AFTER DOM is ready ---------- */
+window.addEventListener('DOMContentLoaded', () => {
+const $ = (id)=>document.getElementById(id);
+
+/* env banner */
+(function(){
+  const hostOk = location.hostname==='localhost'||location.hostname==='127.0.0.1';
+  const schemeOk = location.protocol==='https:'||hostOk;
+  $('httpsBanner').style.display = schemeOk ? 'none' : 'block';
+})();
+
+/* DOM refs */
+const els = {
+  v: $('video'), c: $('overlay'),
+  hudExpr: $('hudExpr'), hudConf: $('hudConf'),
+  hudEnergy: $('hudEnergy'), hudFps: $('hudFps'), hudEng: $('hudEng'),
+  status: $('status'), lastError: $('lastError'),
+  start: $('startBtn'), pause: $('pauseBtn'), stop: $('stopBtn'),
+  bpm: $('bpm'), bpmVal: $('bpmVal'), sens: $('sens'), sensVal: $('sensVal'),
+  glasses: $('glasses'), rehearsal: $('rehearsal'),
+  timeLeft: $('timeLeft'), progressFill: $('progressFill')
+};
+const g = els.c.getContext('2d');
+
+/* ===== state ===== */
+let running=false, modelsReady=false, exprNetLoaded=false;
+let audioStarted=false, isPlaying=false, faces=0;
+let lastLandmarks=null, lastBox=null, filtLms=null, filtBox=null;
+let DETECT_MS=90, lastDetect=0, detecting=false, fpsSm=0;
+const LM_ALPHA=0.5, BOX_ALPHA=0.4, LOCK_FRAMES=14; let lockCountdown=0;
+const ema={neutral:0,happy:0,sad:0,angry:0,disgusted:0,surprised:0,excited:0};
+const SMOOTH=0.25; let MIN_CONF=0.18;
+const WCDNS=[
+  "https://cdn.jsdelivr.net/npm/face-api.js@0.22.2/weights/",
+  "https://unpkg.com/face-api.js@0.22.2/weights/",
+  "https://rawcdn.githack.com/justadudewhohacks/face-api.js/0.22.2/weights/"
+];
+const setStatus = (t)=>{ els.status.textContent = t || `faces:${faces} | models:${modelsReady?'ready':'loading…'}${exprNetLoaded?' (exp✓)':' (exp–)'} | audio:${audioStarted?'on':'off'} | playing:${isPlaying?'yes':'no'}`; };
+
+/* ===== sizing ===== */
+function sizeCanvas(){
+  const rect = els.v.getBoundingClientRect();
+  const r = devicePixelRatio||1;
+  els.c.width = Math.max(640, Math.floor(rect.width*r));
+  els.c.height = Math.max(480, Math.floor(rect.height*r));
+}
+addEventListener('resize', sizeCanvas);
+
+/* ===== camera + models ===== */
+async function startCamera(){
+  if(running) return;
+  try{
+    const hostOk = location.hostname==='localhost'||location.hostname==='127.0.0.1';
+    if(!(isSecureContext||hostOk)) throw new Error('Open via https or http://localhost / http://127.0.0.1');
+
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: { width:{ideal:1280}, height:{ideal:720}, facingMode:'user' }, audio:false
+    });
+    els.v.srcObject = stream;
+    await els.v.play();
+    sizeCanvas();
+
+    await loadModels(); running=true; els.pause.disabled=false; els.stop.disabled=false; setStatus();
+  }catch(e){
+    reportError('Camera error: '+ (e?.message||String(e)));
+    try{
+      const devs = await navigator.mediaDevices.enumerateDevices();
+      const cams = devs.filter(d=>d.kind==='videoinput').map(d=>d.label||'(no label)').join(' | ') || 'none';
+      reportError('Video inputs: '+cams);
+    }catch{}
+  }
+}
+async function loadModels(){
+  for(const base of WCDNS){
+    try{
+      await Promise.all([
+        faceapi.nets.tinyFaceDetector.loadFromUri(base),
+        faceapi.nets.faceLandmark68Net.loadFromUri(base),
+        faceapi.nets.faceExpressionNet.loadFromUri(base)
+      ]);
+      exprNetLoaded=true; modelsReady=true; setStatus(); return;
+    }catch{}
+  }
+  try{
+    await Promise.all([
+      faceapi.nets.tinyFaceDetector.loadFromUri(WCDNS[0]),
+      faceapi.nets.faceLandmark68Net.loadFromUri(WCDNS[0])
+    ]);
+    modelsReady=true; exprNetLoaded=false; setStatus('Expression net blocked — using landmark heuristics.');
+  }catch(e){ reportError('Model load failed: '+e.message); }
+}
+
+/* ===== expression features ===== */
+const clamp01=x=>x<0?0:x>1?1:x, dist=(a,b)=>Math.hypot(a.x-b.x,a.y-b.y);
+function ear(l){ const d1=dist(l[1],l[5]), d2=dist(l[2],l[4]), d3=dist(l[0],l[3]); return (d1+d2)/(2*d3+1e-6); }
+function mar(t){ const d1=dist(t[2],t[10]), d2=dist(t[4],t[8]), d3=dist(t[0],t[6]); return (d1+d2)/(2*d3+1e-6); }
+function center(a){ let x=0,y=0; for(const p of a){x+=p.x;y+=p.y} return {x:x/a.length,y:y/a.length}; }
+function headYaw(l){ const lc=center(l.slice(36,42)), rc=center(l.slice(42,48)), nose=l[33]; const mid={x:(lc.x+rc.x)/2,y:(lc.y+rc.y)/2}; return (nose.x-mid.x); }
+
+function expressionsFromLandmarks(lms){
+  const p=i=>lms[i], eyeL=lms.slice(36,42), eyeR=lms.slice(42,48), mouth=lms.slice(48,68), interoc=dist(eyeL[0], eyeR[3])||1;
+  const earAvg=(ear(eyeL)+ear(eyeR))/2, mouthOpen=mar(mouth), mouthWidth=dist(p(48),p(54))/interoc;
+  const mouthCurve=(p(51).y-(p(48).y+p(54).y)/2)/interoc;
+  const browRaise=((p(37).y-p(19).y)+(p(44).y-p(24).y))/(2*interoc);
+  const innerBrowDist=dist(p(21),p(22))/interoc, yaw=headYaw(lms)/interoc, eyeW=els.glasses.checked?0.5:1.0;
+  const happy=clamp01(0.55*clamp01((-mouthCurve-0.00)/0.16)+0.30*clamp01((mouthWidth-0.42)/0.22)+0.15*clamp01((earAvg-0.24)/0.10));
+  const sad=clamp01(0.55*clamp01((mouthCurve-0.02)/0.14)+0.25*clamp01((0.12-eyeW*browRaise)/0.10));
+  const angry=clamp01(0.65*clamp01((0.26-innerBrowDist)/0.16)+0.20*clamp01((-mouthCurve)/0.14)+0.15*clamp01((0.26-earAvg)/0.12)-0.2*Math.abs(yaw));
+  const disgusted=clamp01(0.6*clamp01((0.18-(Math.abs(p(33).y-p(51).y)/interoc))/0.12)+0.25*clamp01((0.22-mouthOpen)/0.10)+0.15*clamp01((0.26-innerBrowDist)/0.16));
+  const surprised=clamp01(0.6*clamp01((mouthOpen-0.22)/0.26)+0.4*clamp01((eyeW*browRaise-0.00)/0.12));
+  const excited=clamp01(0.6*happy+0.4*surprised);
+  const neutral=clamp01(1-Math.max(happy,sad,angry,disgusted,surprised,excited));
+  const s=+els.sens.value; return {neutral:clamp01(neutral),happy:clamp01(happy*s),sad:clamp01(sad*s),angry:clamp01(angry*s),disgusted:clamp01(disgusted*s),surprised:clamp01(surprised*s),excited:clamp01(excited*s)};
+}
+function dominant(ex){ let k='neutral',v=0; for(const key in ex){ if(ex[key]>v){ v=ex[key]; k=key; }} return [k,v]; }
+
+/* ===== visuals ===== */
+function setSceneBackground(scene){
+  const pal={neutral:['#14202e','#0b0f14'],happy:['#1e293b','#0b1410'],sad:['#0f172a','#0b0f1f'],angry:['#2a0f12','#0b0b0b'],disgusted:['#1a2810','#0b0f0b'],surprised:['#1b1130','#0b0b14'],excited:['#10222e','#0b0f14']}[scene]||['#14202e','#0b0f14'];
+  document.body.style.background=`radial-gradient(1000px 600px at 20% -10%, ${pal[0]}, ${pal[1]} 60%)`;
+}
+
+/* exact-fit drawing:
+   - scale landmarks to *video pixel space* (face-api already gives this)
+   - then map to canvas space and MIRROR horizontally once */
+function drawMeshToCanvas(landmarks){
+  const W=els.v.videoWidth||els.c.width, H=els.v.videoHeight||els.c.height;
+  const sx=els.c.width/W, sy=els.c.height/H;
+
+  g.setTransform(-sx, 0, 0, sy, els.c.width, 0); // mirror X, scale to canvas
+  g.clearRect(-W, 0, W, H);
+
+  g.lineWidth=1.6; g.strokeStyle='rgba(122,198,255,0.85)';
+
+  const idx = {
+    jaw:[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16],
+    browL:[17,18,19,20,21], browR:[22,23,24,25,26],
+    nose:[27,28,29,30,31,32,33,34,35],
+    eyeL:[36,37,38,39,40,41], eyeR:[42,43,44,45,46,47],
+    mouthO:[48,49,50,51,52,53,54,55,56,57,58,59],
+    mouthI:[60,61,62,63,64,65,66,67]
+  };
+
+  const pts=landmarks; // already in video coordinate space
+  const path = (arr, close=false) => {
+    g.beginPath();
+    const p0=pts[arr[0]]; g.moveTo(p0.x, p0.y);
+    for(let i=1;i<arr.length;i++){ const p=pts[arr[i]]; g.lineTo(p.x, p.y); }
+    if(close) g.closePath();
+    g.stroke();
+  };
+  path(idx.jaw); path(idx.browL); path(idx.browR);
+  path(idx.nose.slice(0,4)); path(idx.nose.slice(4));
+  path(idx.eyeL, true); path(idx.eyeR, true);
+  path(idx.mouthO, true); path(idx.mouthI, true);
+
+  // tiny points
+  g.strokeStyle='#9ad1ff'; g.lineWidth=1.1;
+  for(const p of pts){ g.beginPath(); g.arc(p.x, p.y, 1.6/sx, 0, Math.PI*2); g.stroke(); }
+
+  // reset transform for HUD text/etc (future-safe)
+  g.setTransform(1,0,0,1,0,0);
+}
+
+/* ===== audio engine with bigger emotion contrast ===== */
+const Ambient={
+  ctx:null, master:null, dry:null, wet:null, tone:null, limiter:null,
+  nextTime:0, stepsPerBar:8, step:0, lookahead:0.03, scheduleAhead:0.2, timer:null, baseBpm:96, tempo:96,
+  scene:'neutral', lastParams:{energy:0.2,mood:0,edge:0.2,stank:0}, scaleMaj:[0,2,4,5,7,9,11], scaleMin:[0,2,3,5,7,8,10],
+  scales:{maj:[0,2,4,5,7,9,11], min:[0,2,3,5,7,8,10], dor:[0,2,3,5,7,9,10], lyd:[0,2,4,6,7,9,11], phr:[0,1,3,5,7,8,10]},
+  rootMidi:48, chord:[0,4,7,11], padDurBeats:8,
+  arpProb:0.25, sparkleProb:0.15, padBus:null, arpBus:null, percBus:null, sat:null,
+  progIndex:0, progTimer:0, preset:null, barCount:0,
+  poly:{three:false,five:false,hatSwing:0.0},
+  accents:{kick:0.6,snare:0.2,hat:0.5, tom:0.15, shaker:0.25},
+  // new: distinct scene “acts” (after 6 bars in a scene we nudge harmony/tempo)
+  sceneBars:0,
+  presets:{
+    neutral:{mode:'maj',tempoMul:1.0,padBright:0.55,perc:0.35,arp:0.25,sparkle:0.15,scale:'maj',chord:[0,4,7,11],snareNoise:0.1,lowpass:9000,drive:0.08},
+    happy:{mode:'maj',tempoMul:1.2,padBright:0.9, perc:0.55,arp:0.55,sparkle:0.5, scale:'lyd', chord:[0,4,7,11,14],snareNoise:0.08,lowpass:12000,drive:0.14},
+    sad:{mode:'min',tempoMul:0.75,padBright:0.35,perc:0.2, arp:0.12,sparkle:0.12,scale:'dor', chord:[0,3,7,10,14],snareNoise:0.06,lowpass:4200,drive:0.06},
+    angry:{mode:'min',tempoMul:1.35,padBright:0.25,perc:0.98,arp:0.22,sparkle:0.08,scale:'phr', chord:[0,3,6,10],snareNoise:0.6, lowpass:3200,drive:0.95},
+    disgusted:{mode:'min',tempoMul:0.95,padBright:0.22,perc:0.42,arp:0.1, sparkle:0.06,scale:'min', chord:[0,3,6,10],snareNoise:0.4, lowpass:2600,drive:0.35},
+    surprised:{mode:'maj',tempoMul:1.25,padBright:0.8, perc:0.55,arp:0.6, sparkle:0.65,scale:'lyd', chord:[0,4,7,12],snareNoise:0.22,lowpass:10000,drive:0.2},
+    excited:{mode:'maj',tempoMul:1.45,padBright:0.98,perc:0.85,arp:0.7, sparkle:0.55,scale:'maj', chord:[0,7,12,16],snareNoise:0.25,lowpass:13000,drive:0.28}
+  },
+  async start(){ if(!this.ctx){ this.ctx=new (window.AudioContext||window.webkitAudioContext)();
+      this.dry=this.ctx.createGain(); this.wet=this.ctx.createGain(); this.master=this.ctx.createGain();
+      const reverb=this.ctx.createConvolver(); reverb.buffer=this._makeIR(3.6,0.62);
+      const delay=this.ctx.createDelay(2.5); const fb=this.ctx.createGain(); fb.gain.value=0.35; delay.delayTime.value=0.36; delay.connect(fb).connect(delay);
+      this.tone=this.ctx.createBiquadFilter(); this.tone.type='lowpass'; this.tone.frequency.value=9000;
+      this.padBus=this.ctx.createGain(); this.arpBus=this.ctx.createGain(); this.percBus=this.ctx.createGain();
+      this.sat=this.ctx.createWaveShaper(); this.sat.curve=this._mkCurve(0.9); this.sat.oversample='4x';
+      this.dry.gain.value=0.38; this.wet.gain.value=0.66; this.master.gain.value=0;
+
+      this.padBus.connect(this.dry); this.padBus.connect(reverb);
+      this.arpBus.connect(this.dry); this.arpBus.connect(reverb); this.arpBus.connect(delay);
+      this.percBus.connect(this.dry);
+
+      this.dry.connect(this.sat).connect(this.tone).connect(this.master);
+      reverb.connect(this.tone); delay.connect(this.wet); this.wet.connect(this.tone);
+
+      this.limiter=this.ctx.createDynamicsCompressor();
+      this.limiter.threshold.value=-10; this.limiter.knee.value=28; this.limiter.ratio.value=12; this.limiter.attack.value=0.003; this.limiter.release.value=0.25;
+      this.master.connect(this.limiter).connect(this.ctx.destination);
+    }
+    if(this.ctx.state!=='running'){ await this.ctx.resume(); }
+    this.step=0; this.barCount=0; this.sceneBars=0; this.nextTime=this.ctx.currentTime+0.05;
+    this.timer&&clearInterval(this.timer);
+    this.timer=setInterval(()=>this._scheduler(), this.lookahead*1000);
+    this.master.gain.setTargetAtTime(1.0,this.ctx.currentTime,0.5);
+  },
+  stop(){ this.timer&&clearInterval(this.timer); this.timer=null; if(this.ctx){ this.master.gain.setTargetAtTime(0,this.ctx.currentTime,0.35); } },
+  setBaseTempo(b){ this.baseBpm=b; },
+  setScene(s){ if(this.scene!==s){ this.scene=s; this._applyPreset(s); this._shuffleGroove(); this.sceneBars=0; } },
+  _applyPreset(scene){
+    const pr=this.presets[scene]||this.presets.neutral; this.preset=pr;
+    const scaleName=pr.scale||'maj'; const scale=this.scales[scaleName]||this.scaleMaj;
+    this.lastParams.scale=scale;
+    this.rootMidi=(pr.mode==='maj'?48:45);
+    this.chord=[...pr.chord];
+    this.padBus.gain.setTargetAtTime(0.45+0.35*pr.padBright,this.ctx.currentTime,0.25);
+    this.arpBus.gain.setTargetAtTime(pr.arp,this.ctx.currentTime,0.25);
+    this.percBus.gain.setTargetAtTime(pr.perc,this.ctx.currentTime,0.15);
+    this.tone.frequency.setTargetAtTime(pr.lowpass,this.ctx.currentTime,0.4);
+    this.sat.curve=this._mkCurve(pr.drive);
+  },
+  setExpr(ex){
+    const energy=Math.max(ex.happy,ex.excited,ex.surprised,ex.angry),
+          edge=Math.max(ex.angry,ex.disgusted,ex.surprised,ex.sad*0.5),
+          mood=ex.happy+0.4*ex.excited-0.8*ex.sad-0.6*ex.disgusted-0.4*ex.angry,
+          stank=ex.disgusted;
+    const pr=this.preset||this.presets.neutral;
+
+    // tempo + octave dynamics
+    const scaled=this.baseBpm*pr.tempoMul*(0.75+0.55*energy); this.tempo=Math.round(Math.max(40,Math.min(170,scaled)));
+    const octaveShift = (energy>0.7?12:0) + (this.scene==='angry'&&edge>0.55? -12:0);
+
+    this.rootMidi=(pr.mode==='maj'?48:45)+octaveShift+Math.round(2*mood);
+    this.padDurBeats=6+Math.floor(8*(1-0.6*energy));
+    this.arpProb=pr.arp*(0.65+0.9*energy);
+    this.sparkleProb=pr.sparkle*(0.55+0.95*Math.max(0,edge));
+
+    const cut=pr.lowpass*(0.7+0.6*Math.max(0,mood))*(1-0.4*stank);
+    this.tone.frequency.setTargetAtTime(cut,this.ctx.currentTime,0.5);
+
+    // groove knobs
+    this.poly.three = energy>0.52;
+    this.poly.five  = edge>0.44;
+    this.poly.hatSwing = energy>0.63 ? 0.10 : 0.03;
+    this.accents.kick = 0.45 + energy*0.45;
+    this.accents.snare = 0.18 + edge*0.55;
+    this.accents.hat = 0.45 + energy*0.4;
+    this.accents.tom = 0.08 + Math.max(0,edge-0.3)*0.4;
+    this.accents.shaker = 0.15 + energy*0.5;
+
+    els.hudEnergy.style.transform=`scaleX(${Math.max(.08,Math.min(1,0.15+0.85*energy))})`;
+  },
+  _shuffleGroove(){ this.progIndex = (this.progIndex+2)%9; this.poly.three = Math.random()<0.5; this.poly.five  = Math.random()<0.4; },
+  _mkCurve(a=0.8){ const n=4096, c=new Float32Array(n); for(let i=0;i<n;i++){ const x=i*2/n-1; c[i]=Math.tanh(x*3*a);} return c; },
+  _scheduler(){ const spb=60/this.tempo, sec8=spb/2; while(this.nextTime<this.ctx.currentTime+this.scheduleAhead){ const s=this.step%this.stepsPerBar; if(s===0) this._newBar(); this._playStep(s,this.nextTime,sec8); this.nextTime+=sec8; this.step++; } },
+  _chooseProg(){
+    const pr=this.preset||this.presets.neutral;
+    const maj=[[0,4,5,3],[0,3,4,3],[0,5,3,4],[0,2,5,3],[0,6,5,4]];
+    const min=[[0,2,3,2],[0,3,5,3],[0,1,3,1],[0,5,4,3],[0,3,2,1]];
+    const set = (pr.mode==='maj')?maj:min;
+    return set[(this.progIndex++)%set.length];
+  },
+  _newBar(){
+    // “acts” — gentle scene evolution
+    this.sceneBars++;
+    if(this.sceneBars===6 || this.sceneBars===12){
+      // tempo swell or chill
+      const tMul = (this.scene==='happy'||this.scene==='excited'||this.scene==='surprised') ? 1.06 : 0.94;
+      this.baseBpm = Math.max(60, Math.min(140, this.baseBpm*tMul));
+    }
+
+    const sc=this.lastParams.scale||this.scaleMaj;
+    if(this.progTimer%4===0){ this.currProg=this._chooseProg(); }
+    const deg=this.currProg?this.currProg[this.progTimer%this.currProg.length]:0; this.progTimer++;
+    const root=this.rootMidi+sc[(deg%sc.length+sc.length)%sc.length];
+    const chord=[...this.chord];
+    if(Math.random()<0.55) chord.push((this.preset?.mode==='maj')?14:10);
+    if((this.scene==='angry'||this.scene==='disgusted') && Math.random()<0.35) chord.push(1); // add 2nd/min2 tension
+
+    this._pad(root,chord,this.padDurBeats);
+    if(Math.random()<0.65) this._drone(root-12,this.padDurBeats*0.9);
+
+    this._kick();
+    if(Math.random()<this.accents.snare) this._snare();
+    if(Math.random()<this.accents.tom) this._tom(root-7);
+    if(Math.random()<this.accents.shaker) this._shaker();
+
+    if(Math.random()<0.7) this._bass(root-12);
+    this.barCount++;
+  },
+  _osc(t){ const o=this.ctx.createOscillator(); o.type=t; return o; },
+  _env(g,t,a=0.12,s=0.18,r=1.2){ g.gain.setValueAtTime(0,t); g.gain.linearRampToValueAtTime(s,t+a); g.gain.linearRampToValueAtTime(0.0008,t+a+r); },
+  _voice(midi,gain=0.3,t,dur=1.4,filterHz=1800){
+    const f=440*Math.pow(2,(midi-69)/12);
+    const o=this._osc('triangle'); const v=this.ctx.createGain(); v.gain.value=0;
+    const lp=this.ctx.createBiquadFilter(); lp.type='lowpass'; lp.frequency.value=filterHz;
+    o.connect(lp).connect(v).connect(this.arpBus);
+    o.frequency.value=f; o.start(t); o.stop(t+dur+0.2); this._env(v,t,0.1,gain,dur);
+  },
+  _pad(root,ints=[0,4,7,11],beats=8){
+    const dur=(60/this.tempo)*beats; const bright=this.preset?.padBright??0.5; const cutoff=900+4200*bright;
+    ints.forEach((iv,i)=>{ const midi=root+iv+(i>1?12:0); const o=this._osc('sawtooth'); const v=this.ctx.createGain(); v.gain.value=0; const lp=this.ctx.createBiquadFilter(); lp.type='lowpass'; lp.frequency.value=cutoff; o.detune.value=(i-1)*3+(Math.random()-0.5)*3; o.connect(lp).connect(v).connect(this.padBus); const t=this.nextTime+0.02*i; o.start(t); o.stop(t+dur+0.6); this._env(v,t,0.6,0.15/(i+1),dur); });
+  },
+  _drone(root,durB=6){
+    const dur=(60/this.tempo)*durB; const f=440*Math.pow(2,(root-69)/12);
+    const o1=this._osc('sine'), o2=this._osc('sine'); o1.frequency.value=f; o2.frequency.value=f*1.005;
+    const v=this.ctx.createGain(); v.gain.value=0; o1.connect(v); o2.connect(v); v.connect(this.padBus);
+    const t=this.nextTime+0.2; o1.start(t); o2.start(t); o1.stop(t+dur+0.6); o2.stop(t+dur+0.6); this._env(v,t,0.8,0.12,dur);
+  },
+  _kick(){
+    const t=this.nextTime;
+    const k=(off,gain=0.5)=>{ const o=this._osc('sine'); const v=this.ctx.createGain(); v.gain.value=0; o.connect(v).connect(this.percBus); const tt=t+off; o.frequency.setValueAtTime(125,tt); o.frequency.exponentialRampToValueAtTime(45,tt+0.25); v.gain.setValueAtTime(0.001,tt); v.gain.exponentialRampToValueAtTime(gain,tt+0.02); v.gain.exponentialRampToValueAtTime(0.001,tt+0.35); o.start(tt); o.stop(tt+0.4); };
+    const spb=60/this.tempo;
+    [0, 0.5*spb, 1.0*spb, 1.5*spb].forEach((off)=>{ if(Math.random()<this.accents.kick) k(off,0.46); });
+    if(this.poly.three){ const p= (2*spb)/3; for(let i=0;i<3;i++){ if(Math.random()<0.6) k(i*p,0.34); } }
+    if(this.poly.five){ const p= (2*spb)/5; for(let i=0;i<5;i++){ if(Math.random()<0.45) k(i*p,0.28); } }
+  },
+  _bass(root){
+    const f=440*Math.pow(2,(root-69)/12), t=this.nextTime+0.01;
+    const o=this._osc('square'); const lp=this.ctx.createBiquadFilter(); lp.type='lowpass'; lp.frequency.value=210;
+    const v=this.ctx.createGain(); v.gain.value=0; o.connect(lp).connect(v).connect(this.percBus);
+    o.start(t); o.stop(t+0.45); v.gain.setValueAtTime(0.001,t); v.gain.exponentialRampToValueAtTime(0.24,t+0.06); v.gain.exponentialRampToValueAtTime(0.001,t+0.45);
+  },
+  _snare(){
+    const t=this.nextTime+(Math.random()*0.25+0.2);
+    const b=this.ctx.createBuffer(1,this.ctx.sampleRate*0.2,this.ctx.sampleRate); const d=b.getChannelData(0);
+    for(let i=0;i<d.length;i++){ d[i]=(Math.random()*2-1)*Math.pow(1-i/d.length,2); }
+    const src=this.ctx.createBufferSource(); src.buffer=b;
+    const bp=this.ctx.createBiquadFilter(); bp.type='bandpass'; bp.frequency.value=2200; bp.Q.value=1.2;
+    const v=this.ctx.createGain(); v.gain.value=0;
+    src.connect(bp).connect(v).connect(this.percBus); src.start(t);
+    v.gain.setValueAtTime(0.0001,t); v.gain.exponentialRampToValueAtTime(0.28,t+0.02); v.gain.exponentialRampToValueAtTime(0.0001,t+0.18);
+  },
+  _tom(root){
+    const f=440*Math.pow(2,(root-69)/12);
+    const t=this.nextTime+(Math.random()*0.2+0.1);
+    const o=this._osc('sine'); const v=this.ctx.createGain(); v.gain.value=0; o.connect(v).connect(this.percBus);
+    o.frequency.setValueAtTime(f,t); o.frequency.exponentialRampToValueAtTime(f*0.6,t+0.18);
+    v.gain.setValueAtTime(0.001,t); v.gain.exponentialRampToValueAtTime(0.22,t+0.02); v.gain.exponentialRampToValueAtTime(0.0008,t+0.22);
+    o.start(t); o.stop(t+0.25);
+  },
+  _shaker(){
+    const t=this.nextTime;
+    const b=this.ctx.createBuffer(1,this.ctx.sampleRate*0.12,this.ctx.sampleRate); const d=b.getChannelData(0);
+    for(let i=0;i<d.length;i++){ d[i]=(Math.random()*2-1)*0.8; }
+    const src=this.ctx.createBufferSource(); src.buffer=b;
+    const hp=this.ctx.createBiquadFilter(); hp.type='highpass'; hp.frequency.value=5000;
+    const v=this.ctx.createGain(); v.gain.value=0; src.connect(hp).connect(v).connect(this.percBus);
+    const spb=60/this.tempo, step=spb/4; // 16ths
+    for(let i=0;i<8;i++){
+      const swing = (i%2? this.poly.hatSwing*step: 0);
+      const tt=t+i*step+swing;
+      const s=src.playbackRate; s.setValueAtTime(1+Math.random()*0.2, tt);
+    }
+    src.start(t);
+    v.gain.setValueAtTime(0.0001,t); v.gain.linearRampToValueAtTime(0.14,t+0.05); v.gain.linearRampToValueAtTime(0.0001,t+0.45);
+  },
+  _playStep(s,t,sec8){
+    // hats w/ swing on off-beats
+    if(Math.random()<this.accents.hat){
+      const swing = (s%2===1)? this.poly.hatSwing*sec8 : 0;
+      this._voice(this.rootMidi+24,0.12,t+swing,0.08, 6200);
+    }
+    // melodic sparkles & arps
+    if(Math.random()<this.arpProb){ const sc=this.lastParams.scale||this.scaleMaj; const jump=(this.scene==='excited'||this.scene==='surprised')?12:0; const note=this.rootMidi+sc[Math.floor(Math.random()*sc.length)]+jump; this._voice(note,0.3,t+Math.random()*0.04, sec8*(0.9+0.3*Math.random()), 2200+(Math.random()*1000)); }
+    if(Math.random()<this.sparkleProb){ const sc=this.lastParams.scale||this.scaleMaj; const n=this.rootMidi+12+sc[Math.floor(Math.random()*sc.length)]; this._voice(n,0.2,t+Math.random()*0.08, 1.1, 3600); }
+  },
+  _makeIR(seconds=3.4,decay=0.62){ const rate=this.ctx.sampleRate,len=Math.floor(rate*seconds); const ir=this.ctx.createBuffer(2,len,rate); for(let ch=0;ch<2;ch++){ const data=ir.getChannelData(ch); for(let i=0;i<len;i++){ const tt=i/len; data[i]=(Math.random()*2-1)*Math.pow(1-tt,decay*4.2);} } return ir; }
+};
+
+/* ===== detection loop ===== */
+let showStart=null, showTimer=null, SHOW_LEN=180, performanceActive=false; // 3 minutes
+const mmss = (s)=>{ s=Math.max(0,Math.round(s)); const m=String(Math.floor(s/60)).padStart(2,'0'), ss=String(s%60).padStart(2,'0'); return `${m}:${ss}`; };
+function updateTimer(){
+  if(!performanceActive){ els.timeLeft.textContent="--:--"; els.progressFill.style.width="0%"; return; }
+  const now=performance.now()/1000, elapsed=now-showStart, left=Math.max(0,SHOW_LEN-elapsed);
+  els.timeLeft.textContent=els.rehearsal.checked?'REH':mmss(left); els.progressFill.style.width=`${Math.min(1,elapsed/SHOW_LEN)*100}%`;
+  if(!els.rehearsal.checked && left<=0) endShow();
+}
+function startShow(){ performanceActive=true; showStart=performance.now()/1000; updateTimer(); showTimer=setInterval(updateTimer,250); }
+function endShow(){
+  performanceActive=false; clearInterval(showTimer); showTimer=null;
+  Ambient.stop(); const tracks=els.v.srcObject?.getTracks?.()||[]; tracks.forEach(t=>t.stop());
+  isPlaying=false; audioStarted=false; running=false;
+  els.start.disabled=false; els.pause.disabled=true; els.stop.disabled=true; els.pause.textContent='Pause';
+  setStatus('Show complete');
+}
+function reportError(msg){ els.lastError.textContent = msg; console.error(msg); }
+
+/* smoothing */
+function smoothPoint(prev,curr,a){ return {x:prev.x+a*(curr.x-prev.x), y:prev.y+a*(curr.y-prev.y)}; }
+function smoothBox(prev,curr,a){ return {x:prev.x+a*(curr.x-prev.x), y:prev.y+a*(curr.y-prev.y), w:prev.w+a*(curr.w-prev.w), h:prev.h+a*(curr.h-prev.h)}; }
+
+async function detectOnce(){
+  if(!running||!modelsReady) return; detecting=true; const t0=performance.now();
+  try{
+    const size=fpsSm<9?192:fpsSm<14?224:256;
+    const opts=new faceapi.TinyFaceDetectorOptions({scoreThreshold:0.15,inputSize:size});
+    let chain=faceapi.detectAllFaces(els.v,opts).withFaceLandmarks(); if(exprNetLoaded) chain=chain.withFaceExpressions();
+    const res=await chain; faces=res.length;
+    if(faces){
+      // pick largest face
+      const r=[...res].sort((a,b)=>(b.detection.box.width*b.detection.box.height)-(a.detection.box.width*a.detection.box.height))[0];
+
+      // (A) raw landmarks (video coords)
+      const raw=r.landmarks.positions;
+
+      // (B) smooth to reduce jitter
+      if(!filtLms) filtLms=raw; else filtLms=filtLms.map((p,i)=>smoothPoint(p,raw[i],LM_ALPHA));
+      lastLandmarks=filtLms;
+
+      // use detection box for HUD (smoothed)
+      const box=r.detection.box;
+      const b2={x:box.x,y:box.y,w:box.width,h:box.height};
+      if(!filtBox) filtBox=b2; else filtBox=smoothBox(filtBox,b2,BOX_ALPHA);
+      lastBox=filtBox; lockCountdown=LOCK_FRAMES;
+
+      // expression fusion
+      const heur=expressionsFromLandmarks(raw);
+      let ex;
+      if(exprNetLoaded&&r.expressions){
+        const a=r.expressions;
+        const net={neutral:a.neutral||0,happy:a.happy||0,sad:a.sad||0,angry:a.angry||0,disgusted:a.disgusted||0,surprised:a.surprised||0};
+        ex={neutral:clamp01(Math.min(1,0.7*net.neutral+0.5*heur.neutral)),happy:Math.max(net.happy,0.75*heur.happy),sad:Math.max(net.sad,0.75*heur.sad),angry:Math.max(net.angry,0.75*heur.angry),disgusted:Math.max(net.disgusted,0.75*heur.disgusted),surprised:Math.max(net.surprised,0.75*heur.surprised)};
+      } else ex=heur;
+      ex.excited=clamp01(0.5*ex.happy+0.5*ex.surprised);
+
+      for(const k in ema) ema[k]=(1-SMOOTH)*ema[k]+SMOOTH*(ex[k]||0);
+
+      const [scene,val]=dominant(ema);
+      els.hudExpr.textContent=scene==='disgusted'?'stank':scene; els.hudConf.textContent=val.toFixed(2);
+      setSceneBackground(scene);
+      MIN_CONF=0.16+(1/Math.max(1,fpsSm+2))*0.15;
+
+      Ambient.setScene(scene); Ambient.setExpr(ema);
+    } else {
+      if(lockCountdown>0){ lockCountdown--; } else { lastLandmarks=null; lastBox=null; }
+    }
+  }catch(e){ reportError('Detect error: '+e.message); }
+  finally{
+    detecting=false; const dt=performance.now()-t0; const fps=1000/Math.max(1,dt); fpsSm=0.85*fpsSm+0.15*fps; els.hudFps.textContent=fpsSm.toFixed(0);
+    if(fpsSm<10) DETECT_MS=140; else if(fpsSm<16) DETECT_MS=110; else DETECT_MS=90; lastDetect=performance.now();
+  }
+}
+
+function frame(ts){
+  try{
+    if(els.v.readyState>=2){
+      sizeCanvas();
+      g.clearRect(0,0,els.c.width,els.c.height);
+      if(lastLandmarks) drawMeshToCanvas(lastLandmarks);
+    }
+    if(running&&modelsReady&&!detecting&&(ts-lastDetect>DETECT_MS)) detectOnce();
+  } finally { requestAnimationFrame(frame); }
+}
+requestAnimationFrame(frame);
+
+/* ===== UI ===== */
+els.start.addEventListener('click', async ()=>{
+  els.lastError.textContent='';
+  try{
+    await startCamera();
+    await Ambient.start(); Ambient.setBaseTempo(+els.bpm.value);
+    audioStarted=true; isPlaying=true; els.start.disabled=true; els.pause.disabled=false; els.stop.disabled=false;
+    startShow(); setStatus();
+  }catch(e){ reportError('Start failed: '+(e?.message||e)); }
+});
+els.pause.addEventListener('click', async ()=>{
+  if(!audioStarted) return;
+  try{
+    if(isPlaying){ Ambient.stop(); isPlaying=false; els.pause.textContent='Resume'; }
+    else { await Ambient.start(); isPlaying=true; els.pause.textContent='Pause'; }
+  }catch(e){ reportError('Pause/Resume failed: '+(e?.message||e)); }
+});
+els.stop.addEventListener('click', endShow);
+els.bpm.addEventListener('input', ()=>{ els.bpmVal.textContent=els.bpm.value; Ambient.setBaseTempo(+els.bpm.value); });
+els.sens.addEventListener('input', ()=>{ els.sensVal.textContent=els.sens.value; });
+
+setStatus();
+/* end DOMContentLoaded */});
+</script>
+</body>
+</html>
